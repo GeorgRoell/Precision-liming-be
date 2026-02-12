@@ -38,6 +38,12 @@ fake_users_db = {
         "hashed_password": "$2b$12$DcTOKVtUvJxgGH.wQBxQIe1dFv9cqXC3RY7BGaOdIHXJ33BZMAhK2",  # local123
         "email": "local@omya.com",
         "disabled": False,
+    },
+    "web_prod": {
+        "username": "web_prod",
+        "hashed_password": "$2b$12$6VWtV1Tm8A5AeTtrNd3EyO6eNq.fORUKN3IGC6F33/9YgYHqo5DMm",  # Production web backend
+        "email": "web@omya.com",
+        "disabled": False,
     }
 }
 

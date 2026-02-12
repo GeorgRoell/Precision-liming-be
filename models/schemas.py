@@ -50,7 +50,7 @@ class CECCalculationRequest(BaseModel):
     """Request model for CEC calculation."""
     soil_data: List[SoilSample]
     target_ph: float = 6.5
-    fine_dry_soil: float
+    tillage_depth: float  # Tillage depth in cm (replaces fine_dry_soil)
     nv: float
     dose: float = 1.0
     cec_soil: Optional[float] = 15.0
@@ -58,6 +58,7 @@ class CECCalculationRequest(BaseModel):
     max_application_rate: Optional[float] = None
     s_cec_percentage: Optional[float] = None
     modified_s_cec: Optional[float] = None
+    fine_dry_soil: Optional[float] = None  # Deprecated - kept for backward compatibility
 
 
 # Response Models

@@ -115,7 +115,7 @@ async def calculate_cec_prescription(
             }
         ],
         "target_ph": 6.5,
-        "fine_dry_soil": 1500.0,
+        "tillage_depth": 10.0,
         "nv": 53.0,
         "dose": 1.0,
         "liming_mode": "pH Improvement",
@@ -132,14 +132,15 @@ async def calculate_cec_prescription(
 
         method_params = {
             'target_ph': request.target_ph,
-            'fine_dry_soil': request.fine_dry_soil,
+            'tillage_depth': request.tillage_depth,
             'nv': request.nv,
             'dose': request.dose,
             'cec_soil': request.cec_soil,
             'liming_mode': request.liming_mode,
             'max_application_rate': request.max_application_rate,
             's_cec_percentage': request.s_cec_percentage,
-            'modified_s_cec': request.modified_s_cec
+            'modified_s_cec': request.modified_s_cec,
+            'fine_dry_soil': request.fine_dry_soil  # Backward compatibility
         }
 
         calculator = LimingPrescription(method="CEC")
@@ -194,7 +195,7 @@ async def list_calculation_methods():
                 "description": "Cation Exchange Capacity method for precise pH adjustment",
                 "parameters": [
                     "target_ph",
-                    "fine_dry_soil",
+                    "tillage_depth",
                     "nv",
                     "dose",
                     "cec_soil"
