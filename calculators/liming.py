@@ -754,13 +754,14 @@ class CECCalculator:
         current_ph: float,
         target_ph: float,
         cec_soil: float,
-        fine_dry_soil: float,
+        tillage_depth: float,
         nv: float,
         dose: float = 1.0,
         s_cec_percentage: float = None,
         modified_s_cec: float = None,
         liming_mode: str = "pH Improvement",
-        caco3_loss_kg_ha: float = None
+        caco3_loss_kg_ha: float = None,
+        fine_dry_soil: float = None  # Deprecated - kept for backward compatibility
     ) -> float:
         """
         Calculate lime requirement using CEC method.
@@ -769,17 +770,29 @@ class CECCalculator:
             current_ph: Current soil pH
             target_ph: Target pH to achieve
             cec_soil: Cation Exchange Capacity of soil
-            fine_dry_soil: Fine & dry soil value
+            tillage_depth: Tillage depth in cm (replaces fine_dry_soil)
             nv: Neutralizing Value
             dose: Dose factor (default 1.0)
             s_cec_percentage: Current S/CEC percentage
             modified_s_cec: User-modified S/CEC percentage
             liming_mode: Liming strategy ("pH Improvement", "pH Maintenance", "Automatic")
             caco3_loss_kg_ha: Optional CaCO3 loss from leaching (kg/ha/year). If provided and liming_mode is "pH Maintenance", this will be used directly.
+            fine_dry_soil: Deprecated parameter - use tillage_depth instead
 
         Returns:
             Lime requirement in kg/ha
         """
+
+        # Calculate fine_dry_soil from tillage_depth
+        # Formula: fine_dry_soil = 10000 * (tillage_depth/100) * 1.5
+        # Simplified: fine_dry_soil = 150 * tillage_depth
+        if fine_dry_soil is None:
+            calculated_fine_dry_soil = 150 * tillage_depth
+            logger.info(f"CEC: Calculated fine_dry_soil = {calculated_fine_dry_soil} from tillage_depth = {tillage_depth} cm")
+        else:
+            # Backward compatibility: use provided fine_dry_soil if given
+            calculated_fine_dry_soil = fine_dry_soil
+            logger.warning(f"CEC: Using deprecated fine_dry_soil parameter = {fine_dry_soil}")
 
         # Adjust target pH based on liming mode
         effective_target_ph = target_ph
@@ -825,12 +838,12 @@ class CECCalculator:
         if modified_s_cec is None or s_cec_percentage is None:
             # Standard calculation without S/CEC modification
             return CECCalculator._calculate_standard(
-                current_ph, effective_target_ph, cec_soil, fine_dry_soil, nv, dose
+                current_ph, effective_target_ph, cec_soil, calculated_fine_dry_soil, nv, dose
             )
         else:
             # Calculation with S/CEC modification
             return CECCalculator._calculate_with_modified_s_cec(
-                current_ph, effective_target_ph, cec_soil, fine_dry_soil, nv, dose,
+                current_ph, effective_target_ph, cec_soil, calculated_fine_dry_soil, nv, dose,
                 s_cec_percentage, modified_s_cec
             )
 
@@ -839,9 +852,10 @@ class CECCalculator:
         lime_kg_ha: float,
         current_ph: float,
         cec_soil: float,
-        fine_dry_soil: float,
+        tillage_depth: float,
         nv: float,
-        dose: float = 1.0
+        dose: float = 1.0,
+        fine_dry_soil: float = None  # Deprecated - kept for backward compatibility
     ) -> float:
         """
         Reverse-calculate the target pH that will be achieved with a given lime amount.
@@ -850,9 +864,10 @@ class CECCalculator:
             lime_kg_ha: Lime application rate in kg/ha
             current_ph: Current soil pH
             cec_soil: Cation Exchange Capacity of soil
-            fine_dry_soil: Fine & dry soil value
+            tillage_depth: Tillage depth in cm
             nv: Neutralizing Value
             dose: Dose factor
+            fine_dry_soil: Deprecated - use tillage_depth instead
 
         Returns:
             Expected target pH after lime application
@@ -860,13 +875,19 @@ class CECCalculator:
         if lime_kg_ha <= 0:
             return current_ph
 
-        # Reverse the formula to solve for target pH
-        # Original: lime_kg_ha = (((cec_soil * 150/3500) * fine_dry_soil) / (nv*10) / 0.5) * ((target_ph - current_ph) * dose) * 1000
-        # Simplified: lime_kg_ha = K * (target_ph - current_ph) * dose
-        # Where K = (((cec_soil * 150/3500) * fine_dry_soil) / (nv*10) / 0.5) * 1000
+        # Calculate fine_dry_soil from tillage_depth
+        if fine_dry_soil is None:
+            calculated_fine_dry_soil = 150 * tillage_depth
+        else:
+            calculated_fine_dry_soil = fine_dry_soil
 
-        numerator = (cec_soil * 150 / 3500) * fine_dry_soil
-        K = (numerator / (nv * 10) / 0.5) * 1000
+        # Reverse the formula to solve for target pH
+        # Original: lime_kg_ha = (numerator / (nv*10)) * ((target_ph - current_ph) * dose) / 0.5
+        # Simplified: lime_kg_ha = K * (target_ph - current_ph) * dose
+        # Where K = numerator / (nv*10) / 0.5
+
+        numerator = (cec_soil * 150 / 3500) * calculated_fine_dry_soil
+        K = numerator / (nv * 10) / 0.5
 
         # Solve for target_ph:
         # lime_kg_ha = K * (target_ph - current_ph) * dose
@@ -894,13 +915,13 @@ class CECCalculator:
         if current_ph >= target_ph:
             return 0.0
 
-        # Formula: (((CEC Soil * 150/3500) * Fine & dry soil value) / ((NV*10)) / 0.5) * ((Target pH - Current pH) * Dose) * 1000
+        # Formula: (numerator / (nv * 10) * (ph_difference * dose) / 0.5)
+        # Where: numerator = (CEC Soil * 150/3500) * fine_dry_soil
         numerator = (cec_soil * 150 / 3500) * fine_dry_soil
-        # Divide by (NV*10), then divide by 0.5 (two separate divisions)
         ph_difference = target_ph - current_ph
 
-        # Calculate and convert to kg/ha (multiply by 1000)
-        lime_requirement = (numerator / (nv * 10) / 0.5) * (ph_difference * dose) * 1000
+        # New formula: divide by (NV*10), multiply by pH difference and dose, then divide by 0.5
+        lime_requirement = (numerator / (nv * 10)) * (ph_difference * dose) / 0.5
 
         # Debug logging
         print(f"\n=== CEC CALCULATION DEBUG ===")
@@ -914,9 +935,9 @@ class CECCalculator:
         print(f"CEC * 150/3500 = {cec_soil * 150 / 3500}")
         print(f"Numerator = {numerator}")
         print(f"Numerator / (NV*10) = {numerator / (nv * 10)}")
-        print(f"Numerator / (NV*10) / 0.5 = {numerator / (nv * 10) / 0.5}")
         print(f"pH difference = {ph_difference}")
-        print(f"Result = {lime_requirement} kg/ha")
+        print(f"(Numerator / (NV*10)) * (pH diff * Dose) = {(numerator / (nv * 10)) * (ph_difference * dose)}")
+        print(f"Result (after dividing by 0.5) = {lime_requirement} kg/ha")
         print(f"=============================\n")
 
         return max(0.0, lime_requirement)
