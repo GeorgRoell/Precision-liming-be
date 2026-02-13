@@ -63,7 +63,10 @@ async def calculate_vdlufa_prescription(
         }
 
         # Run calculation (your proprietary code - protected on server!)
-        calculator = LimingPrescription(method="VDLUFA")
+        # IMPORTANT: pH Maintenance ALWAYS uses CEC method (new CaCO3 formula with USDA textures)
+        # pH Improvement uses the user-selected method (VDLUFA in Germany, CEC elsewhere)
+        calculation_method = "CEC" if request.liming_mode == "pH Maintenance" else "VDLUFA"
+        calculator = LimingPrescription(method=calculation_method)
         results = calculator.calculate_prescription(soil_data, method_params)
 
         # Calculate summary statistics
@@ -143,7 +146,10 @@ async def calculate_cec_prescription(
             'fine_dry_soil': request.fine_dry_soil  # Backward compatibility
         }
 
-        calculator = LimingPrescription(method="CEC")
+        # IMPORTANT: pH Maintenance ALWAYS uses CEC method (new CaCO3 formula with USDA textures)
+        # CEC endpoint always uses CEC for both Maintenance and Improvement
+        calculation_method = "CEC"  # Always CEC for this endpoint
+        calculator = LimingPrescription(method=calculation_method)
         results = calculator.calculate_prescription(soil_data, method_params)
 
         total_area = sum(r.get('zone_area', 0) or 0 for r in results)
