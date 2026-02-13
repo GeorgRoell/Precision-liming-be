@@ -285,146 +285,180 @@ def calculate_polygon_centroid(ring: list) -> Tuple[float, float]:
 # CaCO3 Loss Calculation from Natural Leaching
 # ==============================================
 
-# Texture class data - mapping from German VDLUFA names to clay percentages
+# NEW SIMPLIFIED FORMULA:
+# CaCO3 Loss (kg/ha/year) = (Rainfall / 1000) × Soil_texture_factor × (pH - 4.0)
+
+# USDA Soil Texture Classification - Leaching Factors
+USDA_TEXTURE_FACTORS = {
+    'Sand': 150,
+    'Loamy Sand': 170,
+    'Sandy Loam': 190,
+    'Loam': 250,
+    'Silt Loam': 260,
+    'Silt': 270,
+    'Sandy Clay Loam': 290,
+    'Clay Loam': 320,
+    'Silty Clay Loam': 340,
+    'Sandy Clay': 360,
+    'Silty Clay': 380,
+    'Clay': 400,
+    # Case-insensitive variations
+    'sand': 150,
+    'loamy sand': 170,
+    'sandy loam': 190,
+    'loam': 250,
+    'silt loam': 260,
+    'silt': 270,
+    'sandy clay loam': 290,
+    'clay loam': 320,
+    'silty clay loam': 340,
+    'sandy clay': 360,
+    'silty clay': 380,
+    'clay': 400,
+}
+
+# VDLUFA German soil texture to USDA mapping (for backward compatibility)
+VDLUFA_TO_USDA_TEXTURE = {
+    'Sand': 'Sand',
+    'Schwach Lehm Sand': 'Loamy Sand',
+    'Stark Lehmiger Sand': 'Loamy Sand',
+    'Sandiger Schl Lehm': 'Sandy Loam',
+    'Lehm': 'Loam',
+    'Schluff': 'Silt',
+    'Toniger Lehm b.Ton': 'Clay Loam',
+    'Ton': 'Clay',
+}
+
+# OLD MAPPINGS - DEPRECATED - Kept for reference only
+# Will be removed in future version
 VDLUFA_TEXTURE_TO_CLAY = {
     'Sand': 5,
     'Schwach Lehm Sand': 12,
     'Stark Lehmiger Sand': 12,
     'Sandiger Schl Lehm': 15,
     'Toniger Lehm b.Ton': 32,
-    # Additional mappings for completeness
     'Lehm': 20,
     'Schluff': 10,
     'Ton': 60,
 }
 
-# CEC Method - USDA/International soil texture to clay percentages
-# These follow standard USDA soil texture triangle classifications
 CEC_TEXTURE_TO_CLAY = {
-    'Sand': 5,                  # 0-10% clay
-    'Loamy Sand': 8,            # 0-15% clay
-    'Sandy Loam': 10,           # 0-20% clay
-    'Loam': 18,                 # 7-27% clay
-    'Silt Loam': 15,            # 0-27% clay
-    'Silt': 6,                  # 0-12% clay
-    'Sandy Clay Loam': 27,      # 20-35% clay
-    'Clay Loam': 33,            # 27-40% clay
-    'Sandy Clay': 42,           # 35-55% clay
-    'Silty Clay': 47,           # 40-60% clay
-    'Clay': 60,                 # 40-100% clay
-    'Sandy Silt Loam': 17,      # Custom classification
-    'Organic': 20,              # High organic matter soil
-    # Case-insensitive variations
-    'sand': 5,
-    'loamy sand': 8,
-    'sandy loam': 10,
-    'loam': 18,
-    'silt loam': 15,
-    'silt': 6,
-    'sandy clay loam': 27,
-    'clay loam': 33,
-    'sandy clay': 42,
-    'silty clay': 47,
-    'clay': 60,
-    'organic': 20,
+    'Sand': 5,
+    'Loamy Sand': 8,
+    'Sandy Loam': 10,
+    'Loam': 18,
+    'Silt Loam': 15,
+    'Silt': 6,
+    'Sandy Clay Loam': 27,
+    'Clay Loam': 33,
+    'Sandy Clay': 42,
+    'Silty Clay': 47,
+    'Clay': 60,
+    'Sandy Silt Loam': 17,
+    'Organic': 20,
 }
-
-
-def get_bicarbonate_factor(ph: float) -> float:
-    """
-    Get bicarbonate factor based on soil pH using Power Law Model.
-
-    This model provides smooth, continuous values instead of stepwise jumps.
-    Formula: B = a * pH^b where a=0.0023, b=5.7923 (R²=0.9852)
-
-    Args:
-        ph: Soil pH value
-
-    Returns:
-        Bicarbonate factor (mg/L)
-    """
-    # Power Law Model coefficients (fitted from VDLUFA data)
-    a = 0.002304  # Coefficient
-    b = 5.792337  # Exponent
-
-    # Calculate bicarbonate factor
-    bicarb_factor = a * (ph ** b)
-
-    # Constrain to reasonable range (5-500 mg/L)
-    # These bounds prevent extreme values outside typical agricultural pH ranges
-    return max(5.0, min(500.0, bicarb_factor))
-
-
-def calculate_drainage_coefficient(clay_percent: float) -> float:
-    """
-    Calculate drainage coefficient from clay content.
-
-    Args:
-        clay_percent: Clay content percentage
-
-    Returns:
-        Drainage coefficient (D)
-    """
-    return 0.6 - (0.005 * clay_percent)
 
 
 def calculate_caco3_loss(precipitation_mm: float, soil_texture: str, ph: float, method: str = "VDLUFA") -> Optional[dict]:
     """
     Calculate CaCO3 loss per hectare per year from natural leaching.
 
-    Formula: CaCO3 Loss = P × (0.6 - 0.005 × Clay%) × B × 0.82 / 100
+    NEW SIMPLIFIED FORMULA:
+    CaCO3 Loss (kg/ha/year) = (Rainfall / 1000) × Soil_texture_factor × (pH - 4.0)
 
     Where:
-    - P = Annual precipitation (mm)
-    - Clay% = Clay content percentage (from soil texture)
-    - B = Bicarbonate factor (from pH)
-    - 0.82 = Conversion factor
+    - Rainfall = Annual precipitation in mm
+    - Soil_texture_factor = Leaching factor from USDA texture classification (150-400)
+    - pH = Soil pH value
 
     Args:
         precipitation_mm: Annual precipitation in mm
-        soil_texture: Soil texture name (VDLUFA or CEC classification depending on method)
+        soil_texture: Soil texture name (USDA or VDLUFA classification)
         ph: Soil pH value
-        method: Calculation method ("VDLUFA" or "CEC") - determines which clay mapping to use
+        method: Calculation method ("VDLUFA" or "CEC") - determines texture mapping
 
     Returns:
         Dictionary containing:
             - caco3_loss: CaCO3 loss in kg/ha/year
-            - clay_percent: Clay content percentage
-            - drainage_coef: Drainage coefficient
-            - bicarbonate_factor: Bicarbonate factor used
+            - texture_factor: Soil texture leaching factor used
+            - ph_factor: pH adjustment factor (pH - 4.0)
         Or None if texture not found
+
+    Example:
+        >>> calculate_caco3_loss(800, "Loam", 6.5, "CEC")
+        {'caco3_loss': 500.0, 'texture_factor': 250, 'ph_factor': 2.5}
     """
     try:
-        # Get clay percentage from texture based on method
-        if method == "CEC":
-            clay_percent = CEC_TEXTURE_TO_CLAY.get(soil_texture)
-        else:  # VDLUFA (default)
-            clay_percent = VDLUFA_TEXTURE_TO_CLAY.get(soil_texture)
+        # Map texture to USDA classification and get factor
+        texture_factor = None
 
-        if clay_percent is None:
+        if method == "VDLUFA":
+            # Convert German VDLUFA texture to USDA equivalent
+            usda_texture = VDLUFA_TO_USDA_TEXTURE.get(soil_texture)
+            if usda_texture:
+                texture_factor = USDA_TEXTURE_FACTORS.get(usda_texture)
+            else:
+                # Try direct lookup (in case USDA name was used)
+                texture_factor = USDA_TEXTURE_FACTORS.get(soil_texture)
+        else:  # CEC method uses USDA classification directly
+            texture_factor = USDA_TEXTURE_FACTORS.get(soil_texture)
+
+        if texture_factor is None:
             logger.warning(f"Unknown soil texture for CaCO3 loss calculation ({method} method): {soil_texture}")
             return None
 
-        # Calculate drainage coefficient
-        drainage_coef = calculate_drainage_coefficient(clay_percent)
+        # Calculate pH factor (pH relative to baseline of 4.0)
+        ph_factor = max(0.0, ph - 4.0)  # Ensure non-negative
 
-        # Get bicarbonate factor from pH
-        bicarbonate_factor = get_bicarbonate_factor(ph)
+        if ph_factor <= 0:
+            logger.warning(f"pH {ph} is at or below baseline 4.0 - no CaCO3 loss calculated")
+            return {
+                'caco3_loss': 0.0,
+                'texture_factor': texture_factor,
+                'ph_factor': ph_factor
+            }
 
-        # Calculate CaCO3 loss
-        # Formula: P × D × B × 0.82 / 100
-        caco3_loss = precipitation_mm * drainage_coef * bicarbonate_factor * 0.82 / 100
+        # Calculate CaCO3 loss using simplified formula
+        # Formula: (Rainfall / 1000) × Texture_factor × (pH - 4.0)
+        caco3_loss = (precipitation_mm / 1000.0) * texture_factor * ph_factor
 
         logger.info(f"Calculated CaCO3 loss ({method}): {caco3_loss:.1f} kg/ha/year "
-                   f"(P={precipitation_mm}mm, texture={soil_texture}, clay={clay_percent}%, pH={ph})")
+                   f"(P={precipitation_mm}mm, texture={soil_texture}, factor={texture_factor}, pH={ph})")
 
         return {
             'caco3_loss': round(caco3_loss, 1),
-            'clay_percent': clay_percent,
-            'drainage_coef': round(drainage_coef, 3),
-            'bicarbonate_factor': bicarbonate_factor
+            'texture_factor': texture_factor,
+            'ph_factor': round(ph_factor, 2)
         }
 
     except Exception as e:
         logger.error(f"Failed to calculate CaCO3 loss: {e}")
         return None
+
+
+# DEPRECATED FUNCTIONS - Kept for backward compatibility
+# Will be removed in future version
+
+def get_bicarbonate_factor(ph: float) -> float:
+    """
+    DEPRECATED: Old bicarbonate factor calculation.
+
+    This function is deprecated and will be removed in a future version.
+    The new CaCO3 loss calculation uses a simpler formula.
+    """
+    logger.warning("get_bicarbonate_factor is deprecated and will be removed")
+    a = 0.002304
+    b = 5.792337
+    bicarb_factor = a * (ph ** b)
+    return max(5.0, min(500.0, bicarb_factor))
+
+
+def calculate_drainage_coefficient(clay_percent: float) -> float:
+    """
+    DEPRECATED: Old drainage coefficient calculation.
+
+    This function is deprecated and will be removed in a future version.
+    The new CaCO3 loss calculation uses a simpler formula.
+    """
+    logger.warning("calculate_drainage_coefficient is deprecated and will be removed")
+    return 0.6 - (0.005 * clay_percent)

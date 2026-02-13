@@ -1213,13 +1213,23 @@ class LimingPrescription:
             # Use default or user-provided CEC value if no texture available
             cec_soil = params.get('cec_soil', 15.0)
 
-        fine_dry_soil = params.get('fine_dry_soil')
+        # Calculate fine_dry_soil from tillage_depth
+        tillage_depth = params.get('tillage_depth', 15.0)  # Default 15 cm
+        fine_dry_soil_param = params.get('fine_dry_soil')  # Deprecated parameter for backward compatibility
+
+        if fine_dry_soil_param is not None:
+            # Use provided fine_dry_soil (backward compatibility)
+            fine_dry_soil = fine_dry_soil_param
+        else:
+            # Calculate from tillage_depth: fine_dry_soil = 150 * tillage_depth
+            fine_dry_soil = 150 * tillage_depth
+
         nv = params.get('nv')
         dose = params.get('dose', 1.0)
         s_cec_percentage = params.get('s_cec_percentage')
         modified_s_cec = params.get('modified_s_cec')
 
-        if any(v is None for v in [current_ph, fine_dry_soil, nv]):
+        if any(v is None for v in [current_ph, nv]):
             return 0.0, "N/A", None, False
 
         # Get liming mode from parameters
