@@ -1006,6 +1006,53 @@ class LimingPrescription:
         self.vdlufa = VDLUFACalculator()
         self.cec = CECCalculator()
 
+    def _determine_zone_calculator(self, sample: Dict, method_params: Dict) -> str:
+        """
+        Determine which calculator to use for a specific zone.
+
+        For VDLUFA countries in Automatic mode, routes based on whether zone needs
+        improvement (VDLUFA) or maintenance (CEC with new formula).
+
+        Args:
+            sample: Zone/sample data
+            method_params: Calculation parameters
+
+        Returns:
+            "VDLUFA" or "CEC" - which calculator to use for this zone
+        """
+        liming_mode = method_params.get('liming_mode', 'pH Improvement')
+
+        # CEC method always uses CEC
+        if self.method == "CEC":
+            return "CEC"
+
+        # VDLUFA method routing logic
+        if liming_mode == "pH Improvement":
+            return "VDLUFA"
+        elif liming_mode == "pH Maintenance":
+            return "CEC"  # Force CEC for maintenance (new CaCO3 formula)
+        elif liming_mode == "Automatic":
+            # Determine if this zone needs improvement or maintenance
+            current_ph = sample.get('ph_value')
+            if current_ph is None:
+                return "VDLUFA"  # Default to VDLUFA if no pH data
+
+            # Get optimal pH to determine mode
+            soil_texture = sample.get('soil_texture') or method_params.get('default_soil_texture', 'Sandiger Schl Lehm')
+            crop_type = method_params.get('crop_type', 'Standard crops')
+            mapped_texture = VDLUFACalculator.map_soil_texture(soil_texture)
+            optimal_ph = VDLUFACalculator._get_optimal_ph(mapped_texture, crop_type)
+
+            # Same logic as in _calculate_vdlufa_prescription
+            if current_ph >= optimal_ph - 0.1:
+                # Zone needs maintenance → Use CEC (new formula)
+                return "CEC"
+            else:
+                # Zone needs improvement → Use VDLUFA
+                return "VDLUFA"
+        else:
+            return "VDLUFA"  # Default fallback
+
     def calculate_prescription(
         self,
         soil_data: List[Dict],
@@ -1025,9 +1072,13 @@ class LimingPrescription:
         results = []
 
         for sample in soil_data:
+            # Determine which calculator to use for THIS specific zone
+            zone_calculator = self._determine_zone_calculator(sample, method_params)
+
             # Determine which soil texture will be used for calculation (needed for CaCO3 loss calc)
+            # Use texture mapping appropriate for the calculator we'll actually use
             original_texture = sample.get('soil_texture')
-            if self.method == "VDLUFA":
+            if zone_calculator == "VDLUFA":
                 if original_texture is None:
                     actual_texture_used = method_params.get('default_soil_texture', 'Sandiger Schl Lehm')
                 else:
@@ -1066,12 +1117,12 @@ class LimingPrescription:
 
                         # Calculate CaCO3 loss from leaching
                         if actual_texture_used and sample.get('ph_value'):
-                            logger.info(f"Calculating CaCO3 loss with texture={actual_texture_used}, pH={sample.get('ph_value')}, method={self.method}")
+                            logger.info(f"Calculating CaCO3 loss with texture={actual_texture_used}, pH={sample.get('ph_value')}, method={zone_calculator}")
                             caco3_loss_data = calculate_caco3_loss(
                                 precipitation_mm=annual_rainfall_mm,
                                 soil_texture=actual_texture_used,
                                 ph=sample.get('ph_value'),
-                                method=self.method  # Use method-specific clay mapping
+                                method=zone_calculator  # Use zone-specific calculator method for texture mapping
                             )
                             logger.info(f"CaCO3 loss calculation result: {caco3_loss_data}")
                         else:
@@ -1091,8 +1142,11 @@ class LimingPrescription:
             if caco3_loss_data:
                 sample_with_caco3['caco3_loss_kg_ha'] = caco3_loss_data.get('caco3_loss')
 
-            # Calculate prescription
-            if self.method == "VDLUFA":
+            # Calculate prescription using zone-specific calculator
+            # This allows VDLUFA countries in Automatic mode to use:
+            # - VDLUFA for improvement zones
+            # - CEC for maintenance zones (new CaCO3 formula)
+            if zone_calculator == "VDLUFA":
                 lime_requirement, applied_mode, target_ph, was_capped = self._calculate_vdlufa_prescription(sample_with_caco3, method_params)
             else:  # CEC
                 lime_requirement, applied_mode, target_ph, was_capped = self._calculate_cec_prescription(sample_with_caco3, method_params)
