@@ -1149,7 +1149,37 @@ class LimingPrescription:
             if zone_calculator == "VDLUFA":
                 lime_requirement, applied_mode, target_ph, was_capped = self._calculate_vdlufa_prescription(sample_with_caco3, method_params)
             else:  # CEC
-                lime_requirement, applied_mode, target_ph, was_capped = self._calculate_cec_prescription(sample_with_caco3, method_params)
+                # When routing from VDLUFA to CEC, ensure CEC-required parameters exist
+                cec_params = method_params.copy()
+
+                # Calculate target_ph from VDLUFA optimal pH if not provided
+                if 'target_ph' not in cec_params or cec_params.get('target_ph') is None:
+                    soil_texture_for_optimal = sample_with_caco3.get('soil_texture') or method_params.get('default_soil_texture', 'Sandiger Schl Lehm')
+                    crop_type = method_params.get('crop_type', 'Standard crops')
+                    mapped_texture = VDLUFACalculator.map_soil_texture(soil_texture_for_optimal)
+                    optimal_ph = VDLUFACalculator._get_optimal_ph(mapped_texture, crop_type)
+                    cec_params['target_ph'] = optimal_ph
+
+                # Provide default CEC parameters if missing
+                if 'nv' not in cec_params or cec_params.get('nv') is None:
+                    # Derive NV from lime_type if available, otherwise default
+                    lime_type = method_params.get('lime_type', 'CaCO3')
+                    nv_mapping = {
+                        'CaO': 179,
+                        'CaCO3': 100,
+                        'Ca(OH)2': 135,
+                        'Agrocarb': 42,
+                        'Omya_Calciprill': 53
+                    }
+                    cec_params['nv'] = nv_mapping.get(lime_type, 100)
+
+                if 'tillage_depth' not in cec_params or cec_params.get('tillage_depth') is None:
+                    cec_params['tillage_depth'] = 15.0  # Default 15 cm
+
+                if 'dose' not in cec_params or cec_params.get('dose') is None:
+                    cec_params['dose'] = 1.0  # Full dose
+
+                lime_requirement, applied_mode, target_ph, was_capped = self._calculate_cec_prescription(sample_with_caco3, cec_params)
 
             # Add prescription result
             result = {
