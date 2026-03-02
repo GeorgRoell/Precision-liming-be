@@ -359,6 +359,65 @@ CEC_TEXTURE_TO_CLAY = {
 }
 
 
+def _normalize_texture_to_usda(soil_texture: str) -> Optional[str]:
+    """
+    Normalize any soil texture string to USDA format for factor lookup.
+
+    Handles:
+    - German VDLUFA names (e.g. 'Lehm', 'Schwach Lehm Sand')
+    - NextFarming API uppercase format (e.g. 'SILTY_CLAY', 'SANDY_LOAM')
+    - Direct USDA names (e.g. 'Silty Clay', 'Sandy Loam')
+    - Lowercase variations
+
+    Returns:
+        USDA texture name suitable for USDA_TEXTURE_FACTORS lookup, or None
+    """
+    if not soil_texture:
+        return None
+
+    # 1. Try German VDLUFA → USDA mapping
+    usda = VDLUFA_TO_USDA_TEXTURE.get(soil_texture)
+    if usda:
+        return usda
+
+    # 2. Try direct lookup in factors dict (covers 'Silty Clay', 'Sandy Loam', etc.)
+    if soil_texture in USDA_TEXTURE_FACTORS:
+        return soil_texture
+
+    # 3. Map NextFarming uppercase format → USDA via inline table
+    NEXTFARMING_TO_USDA = {
+        "SAND": "Sand",
+        "LOAMY_SAND": "Loamy Sand",
+        "SLIGHTLY_LOAMY_SAND": "Loamy Sand",
+        "VERY_LOAMY_SAND": "Loamy Sand",
+        "SANDY_LOAM": "Sandy Loam",
+        "SILTY_LOAM": "Silt Loam",
+        "LOAM": "Loam",
+        "SILT": "Silt",
+        "SANDY_CLAY_LOAM": "Sandy Clay Loam",
+        "CLAYEY_LOAM": "Clay Loam",
+        "SLIGHTLY_CLAYEY_LOAM": "Clay Loam",
+        "SILTY_CLAY_LOAM": "Silty Clay Loam",
+        "LOAMY_CLAY": "Clay Loam",
+        "SANDY_CLAY": "Sandy Clay",
+        "SILTY_CLAY": "Silty Clay",
+        "CLAY": "Clay",
+        "BOG": None,          # Organic, no factor defined
+        "HALF_BOG_SOIL": None,
+    }
+    mapped = NEXTFARMING_TO_USDA.get(soil_texture.upper())
+    if mapped is not None:
+        return mapped
+
+    # 4. Case-insensitive fallback
+    lower = soil_texture.lower()
+    for key in USDA_TEXTURE_FACTORS:
+        if key.lower() == lower:
+            return key
+
+    return None
+
+
 def calculate_caco3_loss(precipitation_mm: float, soil_texture: str, ph: float, method: str = "VDLUFA") -> Optional[dict]:
     """
     Calculate CaCO3 loss per hectare per year from natural leaching.
@@ -373,7 +432,7 @@ def calculate_caco3_loss(precipitation_mm: float, soil_texture: str, ph: float, 
 
     Args:
         precipitation_mm: Annual precipitation in mm
-        soil_texture: Soil texture name (USDA or VDLUFA classification)
+        soil_texture: Soil texture name (USDA, VDLUFA, or NextFarming API format)
         ph: Soil pH value
         method: Calculation method ("VDLUFA" or "CEC") - determines texture mapping
 
@@ -389,19 +448,9 @@ def calculate_caco3_loss(precipitation_mm: float, soil_texture: str, ph: float, 
         {'caco3_loss': 500.0, 'texture_factor': 250, 'ph_factor': 2.5}
     """
     try:
-        # Map texture to USDA classification and get factor
-        texture_factor = None
-
-        if method == "VDLUFA":
-            # Convert German VDLUFA texture to USDA equivalent
-            usda_texture = VDLUFA_TO_USDA_TEXTURE.get(soil_texture)
-            if usda_texture:
-                texture_factor = USDA_TEXTURE_FACTORS.get(usda_texture)
-            else:
-                # Try direct lookup (in case USDA name was used)
-                texture_factor = USDA_TEXTURE_FACTORS.get(soil_texture)
-        else:  # CEC method uses USDA classification directly
-            texture_factor = USDA_TEXTURE_FACTORS.get(soil_texture)
+        # Normalize any texture format to USDA and look up factor
+        usda_texture = _normalize_texture_to_usda(soil_texture)
+        texture_factor = USDA_TEXTURE_FACTORS.get(usda_texture) if usda_texture else None
 
         if texture_factor is None:
             logger.warning(f"Unknown soil texture for CaCO3 loss calculation ({method} method): {soil_texture}")

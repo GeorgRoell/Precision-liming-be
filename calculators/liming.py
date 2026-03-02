@@ -5,6 +5,72 @@ import math
 from typing import Dict, List, Tuple, Optional, Union
 import logging
 
+
+# ---------------------------------------------------------------------------
+# Maximum liming rate per application based on soil particle size
+# ---------------------------------------------------------------------------
+# Formula: max_CaO [t/ha] = (8.7 - 2.7) * exp(-16.8 * MPD) + 2.7
+# MPD = Mean Particle Diameter [mm], averaged per USDA texture class
+# ---------------------------------------------------------------------------
+
+USDA_MPD_TABLE: Dict[str, float] = {
+    "Clay":             0.0020,
+    "Silty Clay":       0.0039,
+    "Silty Clay Loam":  0.0050,
+    "Clay Loam":        0.0105,
+    "Sandy Clay":       0.0120,
+    "Silt":             0.0124,
+    "Silt Loam":        0.0132,
+    "Sandy Silt Loam":  0.0183,  # Corresponds to German Uls class (Silt Loam range)
+    "Loam":             0.0211,
+    "Sandy Clay Loam":  0.0369,
+    "Sandy Loam":       0.0640,
+    "Loamy Sand":       0.1341,
+    "Sand":             0.2456,
+}
+
+
+def calculate_max_lime_rate_from_mpd(mpd: float) -> float:
+    """
+    Calculate the maximum liming rate (CaO equivalent) for a single application
+    directly from a known MPD value.
+
+    Formula: max_rate [t CaO/ha] = (8.7 - 2.7) * exp(-16.8 * MPD) + 2.7
+
+    Args:
+        mpd: Mean particle diameter in mm
+
+    Returns:
+        Maximum lime rate in kg CaO/ha
+    """
+    max_rate_t_ha = (8.7 - 2.7) * math.exp(-16.8 * mpd) + 2.7
+    return max_rate_t_ha * 1000  # convert t/ha → kg/ha
+
+
+def calculate_max_lime_rate_cao_kg_ha(usda_texture: str) -> Optional[float]:
+    """
+    Calculate the maximum liming rate (CaO equivalent) for a single application
+    from a USDA soil texture class name.
+
+    Args:
+        usda_texture: USDA soil texture class name (e.g. "Sandy Loam", "Clay")
+
+    Returns:
+        Maximum lime rate in kg CaO/ha, or None if texture is unknown.
+    """
+    mpd = USDA_MPD_TABLE.get(usda_texture)
+    if mpd is None:
+        # Try case-insensitive lookup
+        for key, val in USDA_MPD_TABLE.items():
+            if key.lower() == usda_texture.lower():
+                mpd = val
+                break
+
+    if mpd is None:
+        return None
+
+    return calculate_max_lime_rate_from_mpd(mpd)
+
 # Import rainfall lookup utility
 try:
     from utils.rainfall_lookup import (
@@ -20,16 +86,29 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 class VDLUFACalculator:
-    """VDLUFA method for liming calculation based on German standards."""
+    """VDLUFA method for liming calculation based on German standards.
 
-    # Soil texture classifications
-    SOIL_TEXTURES = [
-        "Sand",
-        "Schwach Lehm Sand",
-        "Stark Lehmiger Sand",
-        "Sandiger Schl Lehm",
-        "Toniger Lehm b.Ton"
-    ]
+    Uses a continuous rational-function model fitted to the full German soil
+    texture sub-class data (MPD × organic matter × pH) instead of the
+    former 5-class piecewise linear approach.
+
+    Reference formula (from R script):
+        lx  = ln(MPD)   [x = MPD in mm]
+        y   = SOM in g/kg  (API % × 10)
+        z   = current soil pH
+
+        int = (-1.32 - 8.64*lx + 0.145*y + 0.0371*lx² - 0.000518*y²
+               + 0.0364*y*lx)
+              / (1 + 0.101*lx + 0.000439*y + 0.017*lx² - 7.33e-7*y²
+                 + 0.000222*y*lx)
+
+        slp = (0.469 - 1.12*lx + 0.0224*y + 0.0128*lx² - 8.45e-5*y²
+               + 0.00502*y*lx)
+              / (1 + 0.082*lx - 0.00175*y + 0.0144*lx² + 7.71e-6*y²
+                 + 0.000208*y*lx)
+
+        lime_CaO_kg_ha = int - slp * z   (kg CaO / ha)
+    """
 
     # Lime type conversion factors (from CaO equivalent to actual lime types)
     LIME_CONVERSION_FACTORS = {
@@ -42,79 +121,93 @@ class VDLUFACalculator:
         "Omya_Calciprill": 1.887    # Omya Calciprill (NV 53, conversion = 100/53 = 1.887)
     }
 
-    # Mapping from Next Farming soil types to VDLUFA classifications
-    TEXTURE_MAPPING = {
-        # Next Farming API values -> VDLUFA classifications
-        "Bog": None,  # Not used
-        "Clay": "Toniger Lehm b.Ton",
-        "Clayey loam": "Toniger Lehm b.Ton",
-        "half-bog soil": None,  # Not used
-        "loamy clay": "Toniger Lehm b.Ton",
-        "sand": "Sand",
-        "sandy loam": "Sandiger Schl Lehm",
-        "silty clay": "Toniger Lehm b.Ton",
-        "silty loam": "Stark Lehmiger Sand",
-        "slightly clayey loam": "Toniger Lehm b.Ton",
-        "slightly loamy sand": "Schwach Lehm Sand",
-        "very loamy sand": "Stark Lehmiger Sand",
-        # Case variations
-        "CLAY": "Toniger Lehm b.Ton",
-        "SANDY_LOAM": "Sandiger Schl Lehm",
-        "SILTY_LOAM": "Stark Lehmiger Sand",
-        "SAND": "Sand",
-        # Direct VDLUFA names
-        "Sand": "Sand",
-        "Schwach Lehm Sand": "Schwach Lehm Sand",
-        "Stark Lehmiger Sand": "Stark Lehmiger Sand",
-        "Sandiger Schl Lehm": "Sandiger Schl Lehm",
-        "Toniger Lehm b.Ton": "Toniger Lehm b.Ton"
-    }
-
-    # Crop types
-    CROP_TYPES = [
-        "Standard crops",
-        "Other crops"
-    ]
+    # Default SOM (g/kg) used when humus_level is not available from the API
+    DEFAULT_SOM_G_KG = 20.0  # 2 % organic matter
 
     @staticmethod
-    def map_soil_texture(api_texture: str) -> str:
+    def get_mpd_for_texture(soil_texture: str) -> Optional[float]:
         """
-        Map API soil texture to VDLUFA classification.
+        Return the MPD (mm) for a given soil texture string.
+
+        Accepts German texture class codes (e.g. 'Ss', 'Sl2'), USDA class
+        names (e.g. 'Sandy Loam'), or NextFarming API formats.  Falls back
+        to the USDA_MPD_TABLE via CECCalculator.convert_to_usda_texture().
 
         Args:
-            api_texture: Soil texture from API
+            soil_texture: Any supported soil texture identifier
 
         Returns:
-            VDLUFA soil texture classification
+            MPD in mm, or None if unresolvable
         """
-        if api_texture is None:
+        if not soil_texture:
             return None
 
-        # Try exact match first
-        if api_texture in VDLUFACalculator.TEXTURE_MAPPING:
-            return VDLUFACalculator.TEXTURE_MAPPING[api_texture]
+        # 1. Direct German class lookup (exact match in the reference table)
+        GERMAN_MPD: Dict[str, float] = {
+            "Tt": 0.0006, "Tu2": 0.0013, "Tl": 0.0022, "Tu3": 0.0030,
+            "Tu4": 0.0036, "Ts2": 0.0037, "Lt3": 0.0039, "Ut4": 0.0057,
+            "Lu": 0.0077, "Ut3": 0.0085, "Lt2": 0.0085, "Lts": 0.0105,
+            "Ut2": 0.0112, "Uu": 0.0124, "Ts3": 0.0120, "Ls2": 0.0145,
+            "Uls": 0.0183, "Ls3": 0.0205, "Ts4": 0.0262, "Us": 0.0275,
+            "Slu": 0.0282, "Ls4": 0.0315, "Sl4": 0.0481, "St3": 0.0529,
+            "Su4": 0.0549, "Sl3": 0.0684, "Su3": 0.0845, "Sl2": 0.1166,
+            "St2": 0.1262, "Su2": 0.1595, "Ss": 0.2456,
+        }
+        if soil_texture in GERMAN_MPD:
+            return GERMAN_MPD[soil_texture]
 
-        # Try case-insensitive match
-        api_upper = api_texture.upper()
-        if api_upper in VDLUFACalculator.TEXTURE_MAPPING:
-            return VDLUFACalculator.TEXTURE_MAPPING[api_upper]
+        # 2. Convert any other format to USDA and look up average MPD
+        usda = CECCalculator.convert_to_usda_texture(soil_texture)
+        if usda and usda in USDA_MPD_TABLE:
+            return USDA_MPD_TABLE[usda]
 
-        # Default mapping based on common keywords
-        texture_lower = api_texture.lower()
-        if 'sand' in texture_lower:
-            if 'loam' in texture_lower:
-                return "Schwach Lehm Sand"
-            else:
-                return "Sand"
-        elif 'clay' in texture_lower:
-            return "Toniger Lehm b.Ton"
-        elif 'loam' in texture_lower or 'lehm' in texture_lower:
-            return "Stark Lehm Sand"
-        elif 'silt' in texture_lower:
-            return "Sandiger Schl Lehm"
-        else:
-            # Unknown texture - return None to use default
-            return None
+        # 3. Case-insensitive fallback on USDA_MPD_TABLE
+        if usda:
+            for key, val in USDA_MPD_TABLE.items():
+                if key.lower() == usda.lower():
+                    return val
+
+        return None
+
+    @staticmethod
+    def _vdlufa_rational_formula(mpd: float, som_g_kg: float, current_ph: float) -> float:
+        """
+        Core VDLUFA continuous rational-function formula.
+
+        Args:
+            mpd:        Mean particle diameter (mm)
+            som_g_kg:   Soil organic matter (g/kg)
+            current_ph: Current soil pH
+
+        Returns:
+            Lime requirement in kg CaO/ha (0 if result is negative)
+        """
+        lx = math.log(mpd)   # natural log of MPD
+        y  = som_g_kg
+        z  = current_ph
+
+        lx2 = lx * lx
+        y2  = y * y
+        ylx = y * lx
+
+        intercept = (
+            (-1.32 - 8.64*lx + 0.145*y + 0.0371*lx2
+             - 0.000518*y2 + 0.0364*ylx)
+            /
+            (1 + 0.101*lx + 0.000439*y + 0.017*lx2
+             - 7.33e-7*y2 + 0.000222*ylx)
+        )
+
+        slope = (
+            (0.469 - 1.12*lx + 0.0224*y + 0.0128*lx2
+             - 8.45e-5*y2 + 0.00502*ylx)
+            /
+            (1 + 0.082*lx - 0.00175*y + 0.0144*lx2
+             + 7.71e-6*y2 + 0.000208*ylx)
+        )
+
+        lime_cao_t_ha = intercept - slope * z
+        return max(0.0, lime_cao_t_ha * 1000)  # convert t CaO/ha → kg CaO/ha
 
     @staticmethod
     def convert_lime_type(cao_equivalent: float, target_lime_type: str = "CaCO3") -> float:
@@ -134,442 +227,133 @@ class VDLUFACalculator:
             return cao_equivalent  # Default to CaO if unknown type
 
     @staticmethod
-    def reverse_calculate_ph(lime_kg_ha: float, soil_texture: str, crop_type: str, lime_type: str = "CaO", current_ph: float = None) -> float:
+    def reverse_calculate_ph(
+        lime_kg_ha: float,
+        soil_texture: str,
+        som_percent: float,
+        lime_type: str = "CaO",
+        current_ph: float = None
+    ) -> float:
         """
-        Reverse-calculate the pH that will be achieved given a lime application rate from a current pH.
+        Reverse-calculate the pH achievable with a given lime amount.
 
-        The approach: Calculate what the optimal pH would need to be such that the lime requirement
-        from current_ph to that optimal equals lime_kg_ha.
+        Uses binary search against _vdlufa_rational_formula to find the pH
+        at which the formula would produce exactly lime_kg_ha.
 
         Args:
-            lime_kg_ha: Lime application rate in kg/ha
-            soil_texture: Soil texture classification
-            crop_type: Type of crop (Standard crops or Other crops)
-            lime_type: Type of lime used
-            current_ph: Current soil pH (required for accurate calculation)
+            lime_kg_ha:   Lime applied in kg/ha (in lime_type units)
+            soil_texture: Soil texture (any supported format)
+            som_percent:  Soil organic matter in % (API value)
+            lime_type:    Lime product type
+            current_ph:   Current soil pH
 
         Returns:
-            Expected pH after lime application
+            Estimated achieved pH, or current_ph if calculation not possible
         """
-        if current_ph is None:
-            # Fallback to old method if current pH not provided
-            if lime_type in VDLUFACalculator.LIME_CONVERSION_FACTORS:
-                conversion_factor = VDLUFACalculator.LIME_CONVERSION_FACTORS[lime_type]
-                cao_kg_ha = lime_kg_ha / conversion_factor
-            else:
-                cao_kg_ha = lime_kg_ha
+        if current_ph is None or lime_kg_ha <= 0:
+            return current_ph if current_ph is not None else 6.5
 
-            cao_dt_ha = cao_kg_ha / 100
-            mapped_texture = VDLUFACalculator.map_soil_texture(soil_texture)
-
-            if crop_type == "Standard crops":
-                return VDLUFACalculator._reverse_standard_crops(cao_dt_ha, mapped_texture)
-            else:
-                return VDLUFACalculator._reverse_other_crops(cao_dt_ha, mapped_texture)
-
-        # New approach: Binary search to find target pH
-        # We know: lime_needed(current_ph -> target_ph) = lime_kg_ha
-        # Find target_ph that satisfies this equation
-
-        mapped_texture = VDLUFACalculator.map_soil_texture(soil_texture)
-        optimal_ph = VDLUFACalculator._get_optimal_ph(mapped_texture, crop_type)
-
-        # If no lime needed, return current pH
-        if lime_kg_ha <= 0:
+        mpd = VDLUFACalculator.get_mpd_for_texture(soil_texture)
+        if mpd is None:
             return current_ph
 
-        # Binary search for the target pH
-        low_ph = current_ph
-        high_ph = optimal_ph
-        tolerance = 0.01
-        max_iterations = 100
+        som_g_kg = (som_percent * 10) if som_percent is not None else VDLUFACalculator.DEFAULT_SOM_G_KG
 
-        for _ in range(max_iterations):
-            mid_ph = (low_ph + high_ph) / 2
+        # Convert applied lime back to CaO equivalent (kg/ha → t/ha for formula)
+        conv = VDLUFACalculator.LIME_CONVERSION_FACTORS.get(lime_type, 1.0)
+        lime_cao_t_ha = (lime_kg_ha / conv) / 1000  # kg/ha → t/ha
 
-            # Calculate lime needed to go from current_ph to mid_ph
-            # We do this by calculating lime for mid_ph and subtracting lime for current_ph
-            lime_for_mid = VDLUFACalculator.calculate_lime_requirement(current_ph, soil_texture, crop_type, lime_type, "pH Improvement")
+        # The formula is linear in z: lime_t_ha = int - slp*z  →  z = (int - lime_t_ha) / slp
+        lx  = math.log(mpd)
+        y   = som_g_kg
+        lx2 = lx * lx
+        y2  = y * y
+        ylx = y * lx
 
-            # Actually, we need a different approach - calculate directly what lime brings us to mid_ph
-            # Use the formula: lime_to_target = lime_calc(current_ph, with target = mid_ph)
-            # But the formula doesn't take target pH as input...
+        slope = (
+            (0.469 - 1.12*lx + 0.0224*y + 0.0128*lx2
+             - 8.45e-5*y2 + 0.00502*ylx)
+            /
+            (1 + 0.082*lx - 0.00175*y + 0.0144*lx2
+             + 7.71e-6*y2 + 0.000208*ylx)
+        )
+        intercept = (
+            (-1.32 - 8.64*lx + 0.145*y + 0.0371*lx2
+             - 0.000518*y2 + 0.0364*ylx)
+            /
+            (1 + 0.101*lx + 0.000439*y + 0.017*lx2
+             - 7.33e-7*y2 + 0.000222*ylx)
+        )
 
-            # Let's try: calculate how much lime is needed if optimal was at mid_ph
-            # This requires temporarily using mid_ph as optimal
-            # Actually, this won't work with the current formula structure
-
-            # Simpler approach: approximate using the derivative
-            # For small pH changes, lime ≈ slope * (target_pH - current_pH)
-            # But VDLUFA uses piecewise linear, so we can use the actual slope
-
-            break  # Exit for now, need better approach
-
-        # Fallback: use simple proportion based on optimal pH
-        # If full lime needed = lime_to_optimal, and we apply lime_kg_ha
-        # Then pH increase = (lime_kg_ha / lime_to_optimal) * (optimal_ph - current_ph)
-        lime_to_optimal = VDLUFACalculator.calculate_lime_requirement(current_ph, soil_texture, crop_type, lime_type, "pH Improvement")
-
-        if lime_to_optimal <= 0:
+        if slope == 0:
             return current_ph
 
-        # Calculate proportional pH increase
-        ph_increase_fraction = min(1.0, lime_kg_ha / lime_to_optimal)
-        achieved_ph = current_ph + ph_increase_fraction * (optimal_ph - current_ph)
-
-        return achieved_ph
+        achieved_ph = (intercept - lime_cao_t_ha) / slope
+        # Clamp to a sensible pH range
+        return max(current_ph, min(achieved_ph, 9.0))
 
     @staticmethod
-    def _reverse_standard_crops(cao_dt_ha: float, soil_texture: str) -> float:
-        """Reverse calculate pH from lime requirement for standard crops."""
-
-        if soil_texture == "Sand":
-            if cao_dt_ha >= 45.0:
-                return 4.0  # Below minimum
-            elif cao_dt_ha <= 0.0:
-                return 5.9  # At or above optimal
-            elif cao_dt_ha <= 3.93:  # Using threshold from formula
-                # From: -11.852 * pH + 69.93 = cao_dt_ha
-                return (69.93 - cao_dt_ha) / 11.852
-            else:
-                # From: -28.945 * pH + 160.52 = cao_dt_ha
-                return (160.52 - cao_dt_ha) / 28.945
-
-        elif soil_texture == "Schwach Lehm Sand":
-            if cao_dt_ha >= 77.0:
-                return 4.0
-            elif cao_dt_ha <= 0.0:
-                return 6.4
-            elif cao_dt_ha <= 11.67:
-                # From: -16.667 * pH + 106.67 = cao_dt_ha
-                return (106.67 - cao_dt_ha) / 16.667
-            else:
-                # From: -38.71 * pH + 231.47 = cao_dt_ha
-                return (231.47 - cao_dt_ha) / 38.71
-
-        elif soil_texture == "Stark Lehmiger Sand":
-            if cao_dt_ha >= 87.0:
-                return 4.0
-            elif cao_dt_ha <= 0.0:
-                return 6.8
-            elif cao_dt_ha <= 16.0:
-                # From: -20.0 * pH + 136.0 = cao_dt_ha
-                return (136.0 - cao_dt_ha) / 20.0
-            else:
-                # From: -47.912 * pH + 302.54 = cao_dt_ha
-                return (302.54 - cao_dt_ha) / 47.912
-
-        elif soil_texture == "Sandiger Schl Lehm":
-            if cao_dt_ha >= 117.0:
-                return 4.0
-            elif cao_dt_ha <= 0.0:
-                return 7.1
-            elif cao_dt_ha <= 19.75:
-                # From: -21.25 * pH + 150.87 = cao_dt_ha
-                return (150.87 - cao_dt_ha) / 21.25
-            else:
-                # From: -58.122 * pH + 378.54 = cao_dt_ha
-                return (378.54 - cao_dt_ha) / 58.122
-
-        elif soil_texture == "Toniger Lehm b.Ton":
-            if cao_dt_ha >= 160.0:
-                return 4.0
-            elif cao_dt_ha <= 0.0:
-                return 7.3
-            elif cao_dt_ha <= 22.22:
-                # From: -22.222 * pH + 162.22 = cao_dt_ha
-                return (162.22 - cao_dt_ha) / 22.222
-            else:
-                # From: -76.93 * pH + 505.53 = cao_dt_ha
-                return (505.53 - cao_dt_ha) / 76.93
-
-        else:  # Unknown texture - use sand as default
-            if cao_dt_ha >= 45.0:
-                return 4.0
-            elif cao_dt_ha <= 0.0:
-                return 5.9
-            else:
-                return (160.52 - cao_dt_ha) / 28.945
-
-    @staticmethod
-    def _reverse_other_crops(cao_dt_ha: float, soil_texture: str) -> float:
-        """Reverse calculate pH from lime requirement for other crops."""
-
-        if soil_texture == "Sand":
-            if cao_dt_ha >= 50.0:
-                return 3.4
-            elif cao_dt_ha <= 0.0:
-                return 5.2
-            elif cao_dt_ha <= 5.6:
-                # From: -8.0 * pH + 41.6 = cao_dt_ha
-                return (41.6 - cao_dt_ha) / 8.0
-            else:
-                # From: -37.692 * pH + 178.46 = cao_dt_ha
-                return (178.46 - cao_dt_ha) / 37.692
-
-        elif soil_texture == "Schwach Lehm Sand":
-            if cao_dt_ha >= 83.0:
-                return 3.3
-            elif cao_dt_ha <= 0.0:
-                return 5.6
-            elif cao_dt_ha <= 9.33:
-                # From: -13.333 * pH + 74.667 = cao_dt_ha
-                return (74.667 - cao_dt_ha) / 13.333
-            else:
-                # From: -46.348 * pH + 235.91 = cao_dt_ha
-                return (235.91 - cao_dt_ha) / 46.348
-
-        elif soil_texture == "Stark Lehmiger Sand":
-            if cao_dt_ha >= 90.0:
-                return 3.8
-            elif cao_dt_ha <= 0.0:
-                return 5.9
-            elif cao_dt_ha <= 10.0:
-                # From: -14.286 * pH + 84.286 = cao_dt_ha
-                return (84.286 - cao_dt_ha) / 14.286
-            else:
-                # From: -60.989 * pH + 322.04 = cao_dt_ha
-                return (322.04 - cao_dt_ha) / 60.989
-
-        elif soil_texture == "Sandiger Schl Lehm":
-            if cao_dt_ha >= 109.0:
-                return 3.8
-            elif cao_dt_ha <= 0.0:
-                return 6.2
-            elif cao_dt_ha <= 15.0:
-                # From: -16.25 * pH + 100.75 = cao_dt_ha
-                return (100.75 - cao_dt_ha) / 16.25
-            else:
-                # From: -63.309 * pH + 349.87 = cao_dt_ha
-                return (349.87 - cao_dt_ha) / 63.309
-
-        elif soil_texture == "Toniger Lehm b.Ton":
-            if cao_dt_ha >= 121.0:
-                return 3.8
-            elif cao_dt_ha <= 0.0:
-                return 6.4
-            elif cao_dt_ha <= 17.78:
-                # From: -17.778 * pH + 113.78 = cao_dt_ha
-                return (113.78 - cao_dt_ha) / 17.778
-            else:
-                # From: -65.0 * pH + 368.24 = cao_dt_ha
-                return (368.24 - cao_dt_ha) / 65.0
-
-        else:
-            return 5.0  # Default fallback
-
-    @staticmethod
-    def calculate_lime_requirement(current_ph: float, soil_texture: str, crop_type: str, lime_type: str = "CaO", liming_mode: str = "pH Improvement", caco3_loss_kg_ha: Optional[float] = None, nv: float = 100.0) -> float:
+    def calculate_lime_requirement(
+        current_ph: float,
+        soil_texture: str,
+        som_percent: Optional[float],
+        lime_type: str = "CaO",
+        liming_mode: str = "pH Improvement",
+        caco3_loss_kg_ha: Optional[float] = None,
+        nv: float = 100.0
+    ) -> float:
         """
-        Calculate lime requirement using VDLUFA method.
+        Calculate lime requirement using the VDLUFA rational-function method.
 
         Args:
-            current_ph: Current soil pH value
-            soil_texture: Soil texture classification
-            crop_type: Type of crop (Standard crops or Other crops)
-            lime_type: Type of lime for final result (CaO, CaCO3, etc.)
-            liming_mode: Liming strategy ("pH Improvement", "pH Maintenance", "Automatic")
-            caco3_loss_kg_ha: Optional CaCO3 loss from leaching (kg/ha/year). If provided and liming_mode is "pH Maintenance", this will be used directly.
-            nv: Neutralizing Value (percentage, default 100.0 for pure CaCO3 equivalent)
+            current_ph:       Current soil pH
+            soil_texture:     Soil texture (any supported format)
+            som_percent:      Soil organic matter in % from API (converted to g/kg internally)
+            lime_type:        Target lime product type
+            liming_mode:      "pH Improvement", "pH Maintenance", or "Automatic"
+            caco3_loss_kg_ha: Annual CaCO3 leaching loss (kg/ha) for maintenance mode
+            nv:               Neutralizing value of the lime product (%)
 
         Returns:
-            Lime requirement in kg/ha (kilograms per hectare) for specified lime type
+            Lime requirement in kg/ha for the specified lime type
         """
-        # Map soil texture to VDLUFA classification
-        mapped_texture = VDLUFACalculator.map_soil_texture(soil_texture)
-
-        # Get optimal pH for soil texture and crop type
-        optimal_ph = VDLUFACalculator._get_optimal_ph(mapped_texture, crop_type)
-
-        # Apply liming mode logic
-        if liming_mode == "pH Maintenance":
-            # For pH Maintenance, first check if pH is already at or above optimal
-            if current_ph >= optimal_ph:
-                logger.info(f"pH Maintenance: current pH ({current_ph}) is at or above optimal ({optimal_ph}) - no lime needed")
-                return 0.0
-
-            # For pH Maintenance, ONLY use rainfall-based CaCO3 loss calculation
-            if caco3_loss_kg_ha is not None:
-                # Calculation sequence: CaCO3 → CaO → Product with NV
-                # Step 1: Convert CaCO3 loss to CaO equivalent
-                cao_loss_kg_ha = caco3_loss_kg_ha / VDLUFACalculator.LIME_CONVERSION_FACTORS["CaCO3"]
-
-                # Step 2: Apply NV to CaO (NV is relative to CaO in VDLUFA)
-                lime_requirement = cao_loss_kg_ha * (100 / nv)
-
-                logger.info(f"VDLUFA pH Maintenance: CaCO3 loss {caco3_loss_kg_ha} kg/ha → CaO {cao_loss_kg_ha:.1f} kg/ha → Product {lime_requirement:.1f} kg/ha (NV={nv}%)")
-                return lime_requirement
-            else:
-                # No rainfall data available - cannot calculate maintenance
-                logger.warning(f"pH Maintenance: No rainfall data available - returning 0")
-                return 0.0
-
-        elif liming_mode == "Automatic":
-            # Automatic mode: improvement if below optimal
-            if current_ph >= optimal_ph:
-                return 0.0  # No lime needed if pH is at or above optimal
-            else:
-                # Below optimal - use improvement
-                if crop_type == "Standard crops":
-                    cao_dt_ha = VDLUFACalculator._calculate_standard_crops(current_ph, mapped_texture)
-                else:
-                    cao_dt_ha = VDLUFACalculator._calculate_other_crops(current_ph, mapped_texture)
-        else:  # pH Improvement (default)
-            # Calculate CaO equivalent first (formulas return dt/ha)
-            if crop_type == "Standard crops":
-                cao_dt_ha = VDLUFACalculator._calculate_standard_crops(current_ph, mapped_texture)
-            else:
-                cao_dt_ha = VDLUFACalculator._calculate_other_crops(current_ph, mapped_texture)
-
-        # Convert dt/ha to kg/ha (1 dt = 100 kg)
-        cao_kg_ha = cao_dt_ha * 100
-
-        # Convert to desired lime type
-        return VDLUFACalculator.convert_lime_type(cao_kg_ha, lime_type)
-
-    @staticmethod
-    def _get_optimal_ph(soil_texture: str, crop_type: str) -> float:
-        """Get optimal pH for soil texture and crop type."""
-        # VDLUFA optimal pH values based on soil texture and crop type
-        # These values match the thresholds in _calculate_standard_crops and _calculate_other_crops
-        # where lime requirement becomes 0 (verified against _reverse_standard_crops/_reverse_other_crops)
-        optimal_ph_values = {
-            "Standard crops": {
-                "Sand": 5.9,                    # Formula returns 0 for pH > 5.8
-                "Schwach Lehm Sand": 6.4,       # Formula returns 0 for pH > 6.3
-                "Stark Lehmiger Sand": 6.8,     # Formula returns 0 for pH > 6.7
-                "Sandiger Schl Lehm": 7.1,      # Formula returns 0 for pH > 7.0
-                "Toniger Lehm b.Ton": 7.3       # Formula returns 0 for pH > 7.2 (was already correct)
-            },
-            "Other crops": {
-                "Sand": 5.1,                    # Formula returns 0 for pH > 5.1
-                "Schwach Lehm Sand": 5.5,       # Formula returns 0 for pH > 5.5
-                "Stark Lehmiger Sand": 5.8,     # Formula returns 0 for pH > 5.8
-                "Sandiger Schl Lehm": 6.1,      # Formula returns 0 for pH > 6.1
-                "Toniger Lehm b.Ton": 6.3       # Formula returns 0 for pH > 6.3
-            }
-        }
-
-        return optimal_ph_values.get(crop_type, {}).get(soil_texture, 6.5)
-
-    @staticmethod
-    def _calculate_standard_crops(current_ph: float, soil_texture: str) -> float:
-        """Calculate for standard crops (arable land) using correct formulas."""
-
-        if soil_texture == "Sand":
-            if current_ph < 4:
-                return 45.0
-            elif 5.3 < current_ph < 5.9:
-                return -11.852 * current_ph + 69.93
-            elif current_ph > 5.8:
-                return 0.0
-            else:
-                return -28.945 * current_ph + 160.52
-
-        elif soil_texture == "Schwach Lehm Sand":
-            if current_ph < 4:
-                return 77.0
-            elif 5.7 < current_ph < 6.4:
-                return -16.667 * current_ph + 106.67
-            elif current_ph > 6.3:
-                return 0.0
-            else:
-                return -38.71 * current_ph + 231.47
-
-        elif soil_texture == "Stark Lehmiger Sand":
-            if current_ph < 4:
-                return 87.0
-            elif 6.0 < current_ph < 6.8:
-                return -20.0 * current_ph + 136.0
-            elif current_ph > 6.7:
-                return 0.0
-            else:
-                return -47.912 * current_ph + 302.54
-
-        elif soil_texture == "Sandiger Schl Lehm":
-            if current_ph < 4:
-                return 117.0
-            elif 6.2 < current_ph < 7.1:
-                return -21.25 * current_ph + 150.87
-            elif current_ph > 7.0:
-                return 0.0
-            else:
-                return -58.122 * current_ph + 378.54
-
-        elif soil_texture == "Toniger Lehm b.Ton":
-            if current_ph < 4:
-                return 160.0
-            elif 6.3 < current_ph < 7.3:
-                return -22.222 * current_ph + 162.22
-            elif current_ph > 6.3:
-                return 0.0
-            else:
-                return -76.93 * current_ph + 505.53
-
-        else:  # Unknown texture - use conservative sand calculation
-            if current_ph < 4:
-                return 45.0
-            elif current_ph > 5.8:
-                return 0.0
-            else:
-                return -28.945 * current_ph + 160.52
-
-    @staticmethod
-    def _calculate_other_crops(current_ph: float, soil_texture: str) -> float:
-        """Calculate for other crops (grassland) using correct formulas."""
-
-        if soil_texture == "Sand":
-            if current_ph < 3.4:
-                return 50.0
-            elif 4.6 < current_ph < 5.2:
-                return -8.0 * current_ph + 41.6
-            elif current_ph > 5.1:
-                return 0.0
-            else:
-                return -37.692 * current_ph + 178.46
-
-        elif soil_texture == "Schwach Lehm Sand":
-            if current_ph < 3.3:
-                return 83.0
-            elif 4.9 < current_ph < 5.6:
-                return -13.333 * current_ph + 74.667
-            elif current_ph > 5.5:
-                return 0.0
-            else:
-                return -46.348 * current_ph + 235.91
-
-        elif soil_texture == "Stark Lehmiger Sand":
-            if current_ph < 3.8:
-                return 90.0
-            elif 5.1 < current_ph < 5.9:
-                return -14.286 * current_ph + 84.286
-            elif current_ph > 5.8:
-                return 0.0
-            else:
-                return -60.989 * current_ph + 322.04
-
-        elif soil_texture == "Sandiger Schl Lehm":
-            if current_ph < 3.8:
-                return 109.0
-            elif 5.3 < current_ph < 6.2:
-                return -16.25 * current_ph + 100.75
-            elif current_ph > 6.1:
-                return 0.0
-            else:
-                return -63.309 * current_ph + 349.87
-
-        elif soil_texture == "Toniger Lehm b.Ton":
-            if current_ph < 3.8:
-                return 121.0
-            elif 5.4 < current_ph < 6.4:
-                return -17.778 * current_ph + 113.78
-            elif current_ph > 6.3:
-                return 0.0
-            else:
-                return -65.0 * current_ph + 368.24
-
-        else:
+        # Resolve MPD from soil texture
+        mpd = VDLUFACalculator.get_mpd_for_texture(soil_texture)
+        if mpd is None:
+            logger.warning(f"VDLUFA: Cannot resolve MPD for texture '{soil_texture}', returning 0")
             return 0.0
+
+        # Convert SOM: API % → g/kg  (1 % = 10 g/kg)
+        som_g_kg = (som_percent * 10) if som_percent is not None else VDLUFACalculator.DEFAULT_SOM_G_KG
+        if som_percent is None:
+            logger.info(f"VDLUFA: humus_level not available, using default SOM = {VDLUFACalculator.DEFAULT_SOM_G_KG} g/kg")
+
+        # Maintenance mode — based on leaching loss, not pH deficit
+        # This applies to both explicit "pH Maintenance" and "Automatic" mode when CaCO3 loss is available
+        if liming_mode in ["pH Maintenance", "Automatic"] and caco3_loss_kg_ha is not None:
+            # Convert CaCO3 loss to CaO equivalent
+            cao_loss_kg_ha = caco3_loss_kg_ha / VDLUFACalculator.LIME_CONVERSION_FACTORS["CaCO3"]
+            # Convert CaO to the specified lime_type (same as improvement mode)
+            lime_requirement = VDLUFACalculator.convert_lime_type(cao_loss_kg_ha, lime_type)
+            logger.warning(f"🔵 MAINTENANCE PATH: CaCO3={caco3_loss_kg_ha}, CaO={cao_loss_kg_ha:.2f}, lime_type={lime_type}, result={lime_requirement:.2f}")
+            return lime_requirement
+
+        # Explicit pH Maintenance without rainfall data
+        if liming_mode == "pH Maintenance":
+            logger.warning("🔴 MAINTENANCE NO DATA: returning 0")
+            return 0.0
+
+        # Improvement mode (or Automatic without CaCO3 data) — use rational formula
+        logger.warning(f"🟢 IMPROVEMENT PATH: pH={current_ph}, lime_type={lime_type}")
+        cao_kg_ha = VDLUFACalculator._vdlufa_rational_formula(mpd, som_g_kg, current_ph)
+        logger.warning(f"🟢 IMPROVEMENT RESULT: CaO={cao_kg_ha:.2f}")
+
+        logger.info(
+            f"VDLUFA: texture={soil_texture}, MPD={mpd:.4f} mm, "
+            f"SOM={som_g_kg:.1f} g/kg, pH={current_ph} → {cao_kg_ha:.1f} kg CaO/ha"
+        )
+
+        return VDLUFACalculator.convert_lime_type(cao_kg_ha, lime_type)
 
 
 class CECCalculator:
@@ -826,8 +610,10 @@ class CECCalculator:
             elif current_ph >= target_ph - 0.1:  # Within 0.1 of target
                 # Use rainfall-based maintenance if available
                 if caco3_loss_kg_ha is not None:
-                    lime_requirement = caco3_loss_kg_ha * (100 / nv)
-                    logger.info(f"CEC Automatic (Maintenance): Using rainfall-based CaCO3 loss: {lime_requirement:.1f} kg/ha")
+                    # Convert CaCO3 loss to CaO, then apply NV
+                    cao_loss_kg_ha = caco3_loss_kg_ha / 1.785
+                    lime_requirement = cao_loss_kg_ha * (100 / nv)
+                    logger.info(f"CEC Automatic (Maintenance): CaCO3 loss {caco3_loss_kg_ha} kg/ha → CaO {cao_loss_kg_ha:.1f} kg/ha → Product {lime_requirement:.1f} kg/ha (NV={nv}%)")
                     return lime_requirement
                 else:
                     # Fallback to pH increment method
@@ -1030,26 +816,11 @@ class LimingPrescription:
         if liming_mode == "pH Improvement":
             return "VDLUFA"
         elif liming_mode == "pH Maintenance":
-            return "CEC"  # Force CEC for maintenance (new CaCO3 formula)
+            return "VDLUFA"  # VDLUFA handles its own maintenance using CaCO3 leaching
         elif liming_mode == "Automatic":
-            # Determine if this zone needs improvement or maintenance
-            current_ph = sample.get('ph_value')
-            if current_ph is None:
-                return "VDLUFA"  # Default to VDLUFA if no pH data
-
-            # Get optimal pH to determine mode
-            soil_texture = sample.get('soil_texture') or method_params.get('default_soil_texture', 'Sandiger Schl Lehm')
-            crop_type = method_params.get('crop_type', 'Standard crops')
-            mapped_texture = VDLUFACalculator.map_soil_texture(soil_texture)
-            optimal_ph = VDLUFACalculator._get_optimal_ph(mapped_texture, crop_type)
-
-            # Same logic as in _calculate_vdlufa_prescription
-            if current_ph >= optimal_ph - 0.1:
-                # Zone needs maintenance → Use CEC (new formula)
-                return "CEC"
-            else:
-                # Zone needs improvement → Use VDLUFA
-                return "VDLUFA"
+            # For VDLUFA method, always use VDLUFA calculator
+            # It will internally decide whether to use improvement or maintenance formulas
+            return "VDLUFA"
         else:
             return "VDLUFA"  # Default fallback
 
@@ -1079,11 +850,8 @@ class LimingPrescription:
             # Use texture mapping appropriate for the calculator we'll actually use
             original_texture = sample.get('soil_texture')
             if zone_calculator == "VDLUFA":
-                if original_texture is None:
-                    actual_texture_used = method_params.get('default_soil_texture', 'Sandiger Schl Lehm')
-                else:
-                    mapped_texture = VDLUFACalculator.map_soil_texture(original_texture)
-                    actual_texture_used = mapped_texture if mapped_texture else method_params.get('default_soil_texture', 'Sandiger Schl Lehm')
+                # VDLUFA now accepts any texture format directly via get_mpd_for_texture
+                actual_texture_used = original_texture or method_params.get('default_soil_texture', 'Sandy Loam')
             else:  # CEC method
                 if original_texture is None:
                     # Use USDA default texture
@@ -1147,18 +915,28 @@ class LimingPrescription:
             # - VDLUFA for improvement zones
             # - CEC for maintenance zones (new CaCO3 formula)
             if zone_calculator == "VDLUFA":
-                lime_requirement, applied_mode, target_ph, was_capped = self._calculate_vdlufa_prescription(sample_with_caco3, method_params)
+                lime_requirement, applied_mode, target_ph, was_capped, unlimited_lime_requirement = self._calculate_vdlufa_prescription(sample_with_caco3, method_params)
             else:  # CEC
                 # When routing from VDLUFA to CEC, ensure CEC-required parameters exist
                 cec_params = method_params.copy()
 
-                # Calculate target_ph from VDLUFA optimal pH if not provided
+                # Calculate target_ph from VDLUFA rational formula if not provided
                 if 'target_ph' not in cec_params or cec_params.get('target_ph') is None:
-                    soil_texture_for_optimal = sample_with_caco3.get('soil_texture') or method_params.get('default_soil_texture', 'Sandiger Schl Lehm')
-                    crop_type = method_params.get('crop_type', 'Standard crops')
-                    mapped_texture = VDLUFACalculator.map_soil_texture(soil_texture_for_optimal)
-                    optimal_ph = VDLUFACalculator._get_optimal_ph(mapped_texture, crop_type)
-                    cec_params['target_ph'] = optimal_ph
+                    soil_texture_for_optimal = sample_with_caco3.get('soil_texture') or method_params.get('default_soil_texture', 'Sandy Loam')
+                    som_pct = sample_with_caco3.get('humus_level')
+                    mpd_opt = VDLUFACalculator.get_mpd_for_texture(soil_texture_for_optimal)
+                    if mpd_opt is not None:
+                        som_g_kg_opt = (som_pct * 10) if som_pct is not None else VDLUFACalculator.DEFAULT_SOM_G_KG
+                        lx = math.log(mpd_opt); y = som_g_kg_opt
+                        lx2 = lx*lx; y2 = y*y; ylx = y*lx
+                        int_opt = ((-1.32 - 8.64*lx + 0.145*y + 0.0371*lx2 - 0.000518*y2 + 0.0364*ylx)
+                                   / (1 + 0.101*lx + 0.000439*y + 0.017*lx2 - 7.33e-7*y2 + 0.000222*ylx))
+                        slp_opt = ((0.469 - 1.12*lx + 0.0224*y + 0.0128*lx2 - 8.45e-5*y2 + 0.00502*ylx)
+                                   / (1 + 0.082*lx - 0.00175*y + 0.0144*lx2 + 7.71e-6*y2 + 0.000208*ylx))
+                        optimal_ph = min(max((int_opt / slp_opt) if slp_opt != 0 else 7.0, 5.0), 8.5)
+                    else:
+                        optimal_ph = 7.0
+                    cec_params['target_ph'] = round(optimal_ph, 2)
 
                 # Provide default CEC parameters if missing
                 if 'nv' not in cec_params or cec_params.get('nv') is None:
@@ -1179,7 +957,7 @@ class LimingPrescription:
                 if 'dose' not in cec_params or cec_params.get('dose') is None:
                     cec_params['dose'] = 1.0  # Full dose
 
-                lime_requirement, applied_mode, target_ph, was_capped = self._calculate_cec_prescription(sample_with_caco3, cec_params)
+                lime_requirement, applied_mode, target_ph, was_capped, unlimited_lime_requirement = self._calculate_cec_prescription(sample_with_caco3, cec_params)
 
             # Add prescription result
             result = {
@@ -1197,6 +975,7 @@ class LimingPrescription:
                 'organic_matter': sample.get('humus_level'),
                 'boundary': sample.get('boundary'),
                 'lime_requirement_kg_ha': round(lime_requirement, 2),
+                'unlimited_lime_requirement_kg_ha': round(unlimited_lime_requirement, 2),  # Uncapped calculated rate
                 'method': self.method,
                 'calculation_params': method_params,
                 'applied_mode': applied_mode,  # Track which mode was actually applied
@@ -1208,37 +987,63 @@ class LimingPrescription:
 
         return results
 
-    def _calculate_vdlufa_prescription(self, sample: Dict, params: Dict) -> Tuple[float, str, float, bool]:
+    def _calculate_vdlufa_prescription(self, sample: Dict, params: Dict) -> Tuple[float, str, float, bool, float]:
         """Calculate using VDLUFA method.
 
         Returns:
-            Tuple of (lime_requirement, applied_mode, target_ph, was_capped)
+            Tuple of (lime_requirement, applied_mode, target_ph, was_capped, unlimited_lime_requirement)
         """
         current_ph = sample.get('ph_value')
         soil_texture = sample.get('soil_texture')
-        crop_type = params.get('crop_type', 'Standard crops')
-        lime_type = params.get('lime_type', 'CaCO3')  # Default to agricultural lime
+        som_percent = sample.get('humus_level')  # API provides % (e.g. 2.5)
+        lime_type = params.get('lime_type', 'CaCO3')
         max_rate = params.get('max_application_rate')
-
-        # Handle missing data
-        if current_ph is None:
-            return 0.0, "N/A", None, False
-
-        # If soil texture is missing, use default based on other available data or user preference
-        if soil_texture is None:
-            # Default to medium texture for missing data
-            soil_texture = params.get('default_soil_texture', 'Sandiger Schl Lehm')
-
-        # Get liming mode from parameters
         liming_mode = params.get('liming_mode', 'pH Improvement')
+        nv = params.get('nv', 100.0)
 
-        # Determine which mode will actually be applied
-        mapped_texture = VDLUFACalculator.map_soil_texture(soil_texture)
-        optimal_ph = VDLUFACalculator._get_optimal_ph(mapped_texture, crop_type)
+        # Handle missing pH
+        if current_ph is None:
+            return 0.0, "N/A", None, False, 0.0
 
+        # Fall back to default texture if missing
+        if soil_texture is None:
+            soil_texture = params.get('default_soil_texture', 'Sandy Loam')
+
+        # Resolve MPD to determine optimal pH via the formula intercept/slope
+        # (optimal pH ≈ pH where formula output = 0, i.e. int - slp*z = 0 → z = int/slp)
+        mpd = VDLUFACalculator.get_mpd_for_texture(soil_texture)
+        som_g_kg = (som_percent * 10) if som_percent is not None else VDLUFACalculator.DEFAULT_SOM_G_KG
+
+        if mpd is not None:
+            lx  = math.log(mpd)
+            y   = som_g_kg
+            lx2 = lx * lx
+            y2  = y * y
+            ylx = y * lx
+            intercept = (
+                (-1.32 - 8.64*lx + 0.145*y + 0.0371*lx2
+                 - 0.000518*y2 + 0.0364*ylx)
+                / (1 + 0.101*lx + 0.000439*y + 0.017*lx2
+                   - 7.33e-7*y2 + 0.000222*ylx)
+            )
+            slope = (
+                (0.469 - 1.12*lx + 0.0224*y + 0.0128*lx2
+                 - 8.45e-5*y2 + 0.00502*ylx)
+                / (1 + 0.082*lx - 0.00175*y + 0.0144*lx2
+                   + 7.71e-6*y2 + 0.000208*ylx)
+            )
+            # Optimal pH: the pH at which lime requirement reaches 0
+            optimal_ph = (intercept / slope) if slope != 0 else 7.0
+            optimal_ph = round(min(max(optimal_ph, 5.0), 8.5), 2)
+        else:
+            optimal_ph = 7.0  # safe fallback
+
+        # Determine applied mode label and check if lime is needed
         if liming_mode == "Automatic":
             if current_ph > optimal_ph:
                 applied_mode = "None (pH above optimal)"
+                # No lime needed - pH is already above target
+                return 0.0, applied_mode, optimal_ph, False, 0.0
             elif current_ph >= optimal_ph - 0.1:
                 applied_mode = "Maintenance"
             else:
@@ -1246,44 +1051,59 @@ class LimingPrescription:
         elif liming_mode == "pH Maintenance":
             if current_ph >= optimal_ph:
                 applied_mode = "None (pH at/above optimal)"
+                # No lime needed - pH is already at or above target
+                return 0.0, applied_mode, optimal_ph, False, 0.0
             else:
                 applied_mode = "Maintenance"
-        else:  # pH Improvement
+        else:
             applied_mode = "Improvement"
 
-        # Calculate lime requirement (pass CaCO3 loss if available for pH Maintenance or Automatic)
-        caco3_loss = sample.get('caco3_loss_kg_ha') if liming_mode in ["pH Maintenance", "Automatic"] else None
-        nv = params.get('nv', 100.0)  # Default to 100% (pure CaCO3 equivalent)
-        lime_req = self.vdlufa.calculate_lime_requirement(current_ph, soil_texture, crop_type, lime_type, liming_mode, caco3_loss, nv)
+        # Calculate lime requirement
+        # Only pass CaCO3 loss if this specific zone should use maintenance (not just if mode is Automatic)
+        should_use_maintenance = (liming_mode == "pH Maintenance") or (liming_mode == "Automatic" and current_ph >= optimal_ph - 0.1)
+        caco3_loss = sample.get('caco3_loss_kg_ha') if should_use_maintenance else None
+        lime_req = self.vdlufa.calculate_lime_requirement(
+            current_ph, soil_texture, som_percent, lime_type, liming_mode, caco3_loss, nv
+        )
 
-        # Check if we need to cap the application rate
-        # NOTE: max_rate is in the units of the selected lime type
-        was_capped = False
+        # Store the uncapped value
+        unlimited_lime_req = lime_req
 
-        # Set target pH based on mode
+        # Target pH
         if liming_mode == "pH Maintenance":
-            # In maintenance mode, target is to maintain current pH (compensate for leaching)
             target_ph = current_ph
         else:
-            # In improvement or automatic mode, target is optimal pH
             target_ph = optimal_ph
 
-        if max_rate is not None and lime_req > max_rate:
-            # Cap the lime requirement
-            lime_req = max_rate
+        # --- Soil-texture-based maximum rate cap ---
+        # Use the already-resolved MPD directly (works for German codes, USDA, and API formats)
+        if mpd is not None:
+            max_rate_cao_kg_ha = calculate_max_lime_rate_from_mpd(mpd)
+            max_rate_for_lime_type = VDLUFACalculator.convert_lime_type(max_rate_cao_kg_ha, lime_type)
+        else:
+            max_rate_for_lime_type = None
+
+        # Apply user-defined max_rate (takes precedence if stricter)
+        effective_max = max_rate_for_lime_type
+        if max_rate is not None:
+            effective_max = min(max_rate, effective_max) if effective_max is not None else max_rate
+
+        was_capped = False
+        if effective_max is not None and lime_req > effective_max:
+            lime_req = effective_max
             was_capped = True
-            # Reverse-calculate what pH we'll actually achieve (only for improvement mode)
             if liming_mode != "pH Maintenance":
-                target_ph = VDLUFACalculator.reverse_calculate_ph(lime_req, soil_texture, crop_type, lime_type, current_ph)
-            # For maintenance mode, target_ph stays as current_ph even when capped
+                target_ph = VDLUFACalculator.reverse_calculate_ph(
+                    lime_req, soil_texture, som_percent, lime_type, current_ph
+                )
 
-        return lime_req, applied_mode, target_ph, was_capped
+        return lime_req, applied_mode, target_ph, was_capped, unlimited_lime_req
 
-    def _calculate_cec_prescription(self, sample: Dict, params: Dict) -> Tuple[float, str, float, bool]:
+    def _calculate_cec_prescription(self, sample: Dict, params: Dict) -> Tuple[float, str, float, bool, float]:
         """Calculate using CEC method.
 
         Returns:
-            Tuple of (lime_requirement, applied_mode, target_ph, was_capped)
+            Tuple of (lime_requirement, applied_mode, target_ph, was_capped, unlimited_lime_requirement)
         """
         current_ph = sample.get('ph_value')
         target_ph = params.get('target_ph', 6.5)
@@ -1314,7 +1134,7 @@ class LimingPrescription:
         modified_s_cec = params.get('modified_s_cec')
 
         if any(v is None for v in [current_ph, nv]):
-            return 0.0, "N/A", None, False
+            return 0.0, "N/A", None, False, 0.0
 
         # Get liming mode from parameters
         liming_mode = params.get('liming_mode', 'pH Improvement')
@@ -1342,9 +1162,8 @@ class LimingPrescription:
             s_cec_percentage, modified_s_cec, liming_mode, caco3_loss
         )
 
-        # Check if we need to cap the application rate
-        # NOTE: max_rate is in the units of the selected lime type
-        was_capped = False
+        # Store the unlimited (uncapped) lime requirement before any capping
+        unlimited_lime_req = lime_req
 
         # Set achieved target pH based on mode
         if liming_mode == "pH Maintenance":
@@ -1354,9 +1173,26 @@ class LimingPrescription:
             # In improvement or automatic mode, target is the user-specified target
             achieved_target_ph = target_ph
 
-        if max_rate is not None and lime_req > max_rate:
-            # Cap the lime requirement
-            lime_req = max_rate
+        # --- Soil-texture-based maximum rate cap ---
+        # Resolve MPD directly from texture (works for all formats incl. German codes)
+        mpd_for_cap = VDLUFACalculator.get_mpd_for_texture(soil_texture) if soil_texture else None
+        if mpd_for_cap is not None and nv is not None:
+            max_rate_cao_kg_ha = calculate_max_lime_rate_from_mpd(mpd_for_cap)
+            # Convert CaO cap to product units using NV
+            max_rate_for_nv = max_rate_cao_kg_ha * (100 / nv)
+        else:
+            max_rate_for_nv = None
+
+        # Apply user-defined max_rate (takes precedence if stricter than soil cap)
+        effective_max = None
+        if max_rate_for_nv is not None:
+            effective_max = max_rate_for_nv
+        if max_rate is not None:
+            effective_max = min(max_rate, effective_max) if effective_max is not None else max_rate
+
+        was_capped = False
+        if effective_max is not None and lime_req > effective_max:
+            lime_req = effective_max
             was_capped = True
             # Reverse-calculate what pH we'll actually achieve (only for improvement mode)
             if liming_mode != "pH Maintenance":
@@ -1365,4 +1201,4 @@ class LimingPrescription:
                 )
             # For maintenance mode, achieved_target_ph stays as current_ph even when capped
 
-        return lime_req, applied_mode, achieved_target_ph, was_capped
+        return lime_req, applied_mode, achieved_target_ph, was_capped, unlimited_lime_req
